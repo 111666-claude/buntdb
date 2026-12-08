@@ -803,6 +803,119 @@ func renameFile(src, dest string) error {
 	return err
 }
 
+const (
+	// maxLoadArrayLen is the largest number of arguments that a single
+	// command in an AOF stream may declare. The loader only understands
+	// FLUSHDB (1), DEL (2) and SET (3 or 5), so no valid record is longer.
+	maxLoadArrayLen = 5
+
+	// maxLoadBulkLen caps the size of a single bulk string. Anything larger
+	// is a corrupt length and is rejected instead of attempting an
+	// allocation that the data itself could never justify.
+	maxLoadBulkLen = 512 << 20
+
+	// maxRESPHeaderLen bounds a single '*' or '$' header line. The longest
+	// legitimate header is a bulk length of maxLoadBulkLen, so this leaves
+	// ample room while preventing a corrupt stream without a newline from
+	// forcing an unbounded read.
+	maxRESPHeaderLen = 256
+)
+
+// readRESPHeader reads a single header line, including the trailing newline.
+// It never buffers more than maxRESPHeaderLen bytes. A stream that ends
+// before the newline returns the underlying io.EOF, which readLoad converts
+// to io.ErrUnexpectedEOF so the truncated tail can be discarded.
+func readRESPHeader(r *bufio.Reader) ([]byte, error) {
+	line := make([]byte, 0, 32)
+	for {
+		c, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		line = append(line, c)
+		if c == '\n' {
+			return line, nil
+		}
+		if len(line) > maxRESPHeaderLen {
+			return nil, ErrInvalid
+		}
+	}
+}
+
+// parseRESPLength parses the decimal integer that follows a '*' or '$'
+// prefix in a RESP header line. The line must be CRLF terminated and contain
+// only digits between the prefix and the CRLF. It returns ok=false when the
+// line has the wrong shape, and a non-nil error when the value is too large
+// to represent in the requested bound.
+func parseRESPLength(line []byte, prefix byte, max int) (n int, ok bool, err error) {
+	if len(line) < 4 || line[0] != prefix {
+		return 0, false, nil
+	}
+	if line[len(line)-1] != '\n' || line[len(line)-2] != '\r' {
+		return 0, false, nil
+	}
+	var v uint64
+	for _, c := range line[1 : len(line)-2] {
+		if c < '0' || c > '9' {
+			return 0, false, nil
+		}
+		v = v*10 + uint64(c-'0')
+		if v > uint64(max) {
+			// Ranges are capped well below MaxUint64, so this check also
+			// prevents any wrap-around on arbitrarily long digit strings.
+			return 0, false, ErrInvalid
+		}
+	}
+	return int(v), true, nil
+}
+
+// readBulkData reads exactly need bytes from r. The buffer grows only as the
+// bytes actually arrive, so a bogus length in a corrupt stream cannot force
+// a large allocation before the underlying reader has produced the data.
+func readBulkData(r io.Reader, scratch []byte, need int) ([]byte, error) {
+	scratch = scratch[:0]
+	for len(scratch) < need {
+		if cap(scratch) <= len(scratch) {
+			newCap := cap(scratch) * 2
+			if newCap < 4096 {
+				newCap = 4096
+			}
+			if newCap > need {
+				newCap = need
+			}
+			ndata := make([]byte, len(scratch), newCap)
+			copy(ndata, scratch)
+			scratch = ndata
+		}
+		next := cap(scratch)
+		if next > need {
+			next = need
+		}
+		if _, err := io.ReadFull(r, scratch[len(scratch):next]); err != nil {
+			return scratch, err
+		}
+		scratch = scratch[:next]
+	}
+	return scratch, nil
+}
+
+// asciiLowerEq reports whether s equals lower, ignoring ASCII case.
+func asciiLowerEq(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // readLoad reads from the reader and loads commands into the database.
 // modTime is the modified time of the reader, should be no greater than
 // the current time.Now().
@@ -814,8 +927,8 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 		}
 	}()
 	totalSize := int64(0)
-	data := make([]byte, 4096)
-	parts := make([]string, 0, 8)
+	data := make([]byte, 0, 4096)
+	parts := make([]string, 0, maxLoadArrayLen)
 	r := bufio.NewReader(rd)
 	for {
 		// peek at the first byte. If it's a 'nul' control character then
@@ -839,91 +952,54 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 		// read a single command.
 		// first we should read the number of parts that the of the command
 		cmdByteSize := int64(0)
-		line, err := r.ReadBytes('\n')
+		line, err := readRESPHeader(r)
 		if err != nil {
 			return totalSize, err
 		}
-		if line[0] != '*' {
+		arrayLen, ok, err := parseRESPLength(line, '*', maxLoadArrayLen)
+		if err != nil {
+			return totalSize, err
+		}
+		if !ok {
 			return totalSize, ErrInvalid
 		}
 		cmdByteSize += int64(len(line))
 
-		// convert the string number to and int
-		var n int
-		if len(line) == 4 && line[len(line)-2] == '\r' {
-			if line[1] < '0' || line[1] > '9' {
-				return totalSize, ErrInvalid
-			}
-			n = int(line[1] - '0')
-		} else {
-			if len(line) < 5 || line[len(line)-2] != '\r' {
-				return totalSize, ErrInvalid
-			}
-			for i := 1; i < len(line)-2; i++ {
-				if line[i] < '0' || line[i] > '9' {
-					return totalSize, ErrInvalid
-				}
-				n = n*10 + int(line[i]-'0')
-			}
-		}
 		// read each part of the command.
 		parts = parts[:0]
-		for i := 0; i < n; i++ {
+		for i := 0; i < arrayLen; i++ {
 			// read the number of bytes of the part.
-			line, err := r.ReadBytes('\n')
+			line, err := readRESPHeader(r)
 			if err != nil {
 				return totalSize, err
 			}
-			if line[0] != '$' {
+			argLen, ok, err := parseRESPLength(line, '$', maxLoadBulkLen)
+			if err != nil {
+				return totalSize, err
+			}
+			if !ok {
 				return totalSize, ErrInvalid
 			}
 			cmdByteSize += int64(len(line))
-			// convert the string number to and int
-			var n int
-			if len(line) == 4 && line[len(line)-2] == '\r' {
-				if line[1] < '0' || line[1] > '9' {
-					return totalSize, ErrInvalid
-				}
-				n = int(line[1] - '0')
-			} else {
-				if len(line) < 5 || line[len(line)-2] != '\r' {
-					return totalSize, ErrInvalid
-				}
-				for i := 1; i < len(line)-2; i++ {
-					if line[i] < '0' || line[i] > '9' {
-						return totalSize, ErrInvalid
-					}
-					n = n*10 + int(line[i]-'0')
-				}
-			}
-			// resize the read buffer
-			if len(data) < n+2 {
-				dataln := len(data)
-				for dataln < n+2 {
-					dataln *= 2
-				}
-				data = make([]byte, dataln)
-			}
-			if _, err = io.ReadFull(r, data[:n+2]); err != nil {
+			data, err = readBulkData(r, data, argLen+2)
+			if err != nil {
 				return totalSize, err
 			}
-			if data[n] != '\r' || data[n+1] != '\n' {
+			if data[argLen] != '\r' || data[argLen+1] != '\n' {
 				return totalSize, ErrInvalid
 			}
 			// copy string
-			parts = append(parts, string(data[:n]))
-			cmdByteSize += int64(n + 2)
+			parts = append(parts, string(data[:argLen]))
+			cmdByteSize += int64(argLen + 2)
 		}
 		// finished reading the command
 
 		if len(parts) == 0 {
 			continue
 		}
-		if (parts[0][0] == 's' || parts[0][0] == 'S') &&
-			(parts[0][1] == 'e' || parts[0][1] == 'E') &&
-			(parts[0][2] == 't' || parts[0][2] == 'T') {
+		if asciiLowerEq(parts[0], "set") {
 			// SET
-			if len(parts) < 3 || len(parts) == 4 || len(parts) > 5 {
+			if len(parts) != 3 && len(parts) != 5 {
 				return totalSize, ErrInvalid
 			}
 			if len(parts) == 5 {
@@ -960,16 +1036,13 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 			} else {
 				db.insertIntoDatabase(&dbItem{key: parts[1], val: parts[2]})
 			}
-		} else if (parts[0][0] == 'd' || parts[0][0] == 'D') &&
-			(parts[0][1] == 'e' || parts[0][1] == 'E') &&
-			(parts[0][2] == 'l' || parts[0][2] == 'L') {
+		} else if asciiLowerEq(parts[0], "del") {
 			// DEL
 			if len(parts) != 2 {
 				return totalSize, ErrInvalid
 			}
 			db.deleteFromDatabase(&dbItem{key: parts[1]})
-		} else if (parts[0][0] == 'f' || parts[0][0] == 'F') &&
-			strings.ToLower(parts[0]) == "flushdb" {
+		} else if asciiLowerEq(parts[0], "flushdb") {
 			db.keys = btreeNew(lessCtx(nil))
 			db.exps = btreeNew(lessCtx(&exctx{db}))
 			db.idxs = make(map[string]*index)
