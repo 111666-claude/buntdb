@@ -148,6 +148,245 @@ func TestSaveLoad(t *testing.T) {
 	}
 }
 
+func TestLoadAtomicInvalidTail(t *testing.T) {
+	// generate a valid stream containing new keys
+	src, _ := Open(":memory:")
+	defer src.Close()
+	if err := src.Update(func(tx *Tx) error {
+		for i := 0; i < 10; i++ {
+			if _, _, err := tx.Set(fmt.Sprintf("newkey:%d", i), "newval", nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := src.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+	// corrupt the tail of the stream
+	buf.WriteString("junk\r\n")
+	data := buf.Bytes()
+
+	// the original Load keeps its compatible behavior: it returns an
+	// error, but the commands before the bad tail have already been
+	// applied and remain visible.
+	db1, _ := Open(":memory:")
+	defer db1.Close()
+	if err := db1.Update(func(tx *Tx) error {
+		_, _, err := tx.Set("oldkey", "oldval", nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Load(bytes.NewReader(data)); err == nil {
+		t.Fatal("expected error")
+	}
+	if err := db1.View(func(tx *Tx) error {
+		if _, err := tx.Get("newkey:0"); err != nil {
+			t.Fatalf("expected Load to leave new keys behind, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the atomic entry returns an error and leaves the database exactly
+	// as it was before the failed import.
+	db2, _ := Open(":memory:")
+	defer db2.Close()
+	if err := db2.Update(func(tx *Tx) error {
+		_, _, err := tx.Set("oldkey", "oldval", nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.LoadAtomic(bytes.NewReader(data)); err == nil {
+		t.Fatal("expected error")
+	}
+	if err := db2.View(func(tx *Tx) error {
+		val, err := tx.Get("oldkey")
+		if err != nil {
+			t.Fatalf("expected old key to survive, got %v", err)
+		}
+		if val != "oldval" {
+			t.Fatalf("expected 'oldval', got '%s'", val)
+		}
+		for i := 0; i < 10; i++ {
+			if _, err := tx.Get(fmt.Sprintf("newkey:%d", i)); err != ErrNotFound {
+				t.Fatalf("expected '%v', got '%v'", ErrNotFound, err)
+			}
+		}
+		var n int
+		if err := tx.Ascend("", func(key, value string) bool {
+			n++
+			return true
+		}); err != nil {
+			return err
+		}
+		if n != 1 {
+			t.Fatalf("expected 1 key, got %d", n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadAtomic(t *testing.T) {
+	// generate a valid stream
+	src, _ := Open(":memory:")
+	defer src.Close()
+	if err := src.Update(func(tx *Tx) error {
+		for i := 0; i < 20; i++ {
+			if _, _, err := tx.Set(fmt.Sprintf("key:%d", i), fmt.Sprintf("planet:%d", i), nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := src.Save(&buf); err != nil {
+		t.Fatal(err)
+	}
+
+	// a normal import applies the entire stream
+	db, _ := Open(":memory:")
+	defer db.Close()
+	if err := db.LoadAtomic(bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		for i := 0; i < 20; i++ {
+			ex := fmt.Sprintf("planet:%d", i)
+			val, err := tx.Get(fmt.Sprintf("key:%d", i))
+			if err != nil {
+				return err
+			}
+			if ex != val {
+				t.Fatalf("expected %s, got %s", ex, val)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// a truncated stream fails and changes nothing
+	truncated := buf.Bytes()[:buf.Len()-3]
+	if err := db.LoadAtomic(bytes.NewReader(truncated)); err == nil {
+		t.Fatal("expected error")
+	}
+	if err := db.View(func(tx *Tx) error {
+		for i := 0; i < 20; i++ {
+			if _, err := tx.Get(fmt.Sprintf("key:%d", i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadAtomicExpires(t *testing.T) {
+	// hand-crafted stream: plain set, an already-expired value which
+	// deletes the key, and a live ttl value.
+	stream := "*3\r\n$3\r\nset\r\n$4\r\nkey1\r\n$4\r\nval1\r\n" +
+		"*3\r\n$3\r\nset\r\n$4\r\nkey2\r\n$4\r\nval2\r\n" +
+		"*5\r\n$3\r\nset\r\n$4\r\nkey2\r\n$4\r\nval2\r\n$2\r\nae\r\n$1\r\n1\r\n" +
+		"*5\r\n$3\r\nset\r\n$4\r\nkey3\r\n$4\r\nval3\r\n$2\r\nex\r\n$3\r\n100\r\n"
+	db, _ := Open(":memory:")
+	defer db.Close()
+	if err := db.LoadAtomic(strings.NewReader(stream)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		val, err := tx.Get("key1")
+		if err != nil {
+			return err
+		}
+		if val != "val1" {
+			t.Fatalf("expected 'val1', got '%s'", val)
+		}
+		if _, err := tx.Get("key2"); err != ErrNotFound {
+			t.Fatalf("expected '%v', got '%v'", ErrNotFound, err)
+		}
+		val, err = tx.Get("key3")
+		if err != nil {
+			return err
+		}
+		if val != "val3" {
+			t.Fatalf("expected 'val3', got '%s'", val)
+		}
+		ttl, err := tx.TTL("key3")
+		if err != nil {
+			return err
+		}
+		if ttl <= 0 || ttl > 100*time.Second {
+			t.Fatalf("unexpected ttl %v", ttl)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// errReader returns valid data once and then fails.
+type errReader struct {
+	data []byte
+	done bool
+}
+
+func (r *errReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, errors.New("read failure")
+	}
+	r.done = true
+	return copy(p, r.data), nil
+}
+
+func TestLoadAtomicReaderError(t *testing.T) {
+	db, _ := Open(":memory:")
+	defer db.Close()
+	if err := db.Update(func(tx *Tx) error {
+		_, _, err := tx.Set("oldkey", "oldval", nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rd := &errReader{
+		data: []byte("*3\r\n$3\r\nset\r\n$4\r\nkey1\r\n$4\r\nval1\r\n"),
+	}
+	if err := db.LoadAtomic(rd); err == nil {
+		t.Fatal("expected error")
+	}
+	if err := db.View(func(tx *Tx) error {
+		if _, err := tx.Get("oldkey"); err != nil {
+			t.Fatalf("expected old key to survive, got %v", err)
+		}
+		if _, err := tx.Get("key1"); err != ErrNotFound {
+			t.Fatalf("expected '%v', got '%v'", ErrNotFound, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadAtomicPersist(t *testing.T) {
+	// databases that persist to disk reject the atomic entry too
+	db := testOpen(t)
+	defer testClose(db)
+	if err := db.LoadAtomic(strings.NewReader("")); err != ErrPersistenceActive {
+		t.Fatalf("expected '%v', got '%v'", ErrPersistenceActive, err)
+	}
+}
+
 func TestMutatingIterator(t *testing.T) {
 	db := testOpen(t)
 	defer testClose(db)

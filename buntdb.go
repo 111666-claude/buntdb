@@ -247,6 +247,35 @@ func (db *DB) Load(rd io.Reader) error {
 	return err
 }
 
+// LoadAtomic loads commands from reader atomically. The entire stream is
+// parsed and validated first; the commands are only applied to the database
+// after the stream has been read in full without error. If the stream
+// contains a syntax error, is truncated, or the reader fails, the database
+// is left untouched, as if the import never happened. On success the
+// commands are applied with the same semantics as Load, and concurrent
+// readers never see a partially applied stream.
+// Note that this can only work for fully in-memory databases opened with
+// Open(":memory:").
+func (db *DB) LoadAtomic(rd io.Reader) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.persist {
+		// cannot load into databases that persist to disk
+		return ErrPersistenceActive
+	}
+	var ops []loadOp
+	_, err := db.readLoadOps(rd, time.Now(), func(op loadOp) {
+		ops = append(ops, op)
+	})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		db.applyLoadOp(op)
+	}
+	return nil
+}
+
 // index represents a b-tree or r-tree index and also acts as the
 // b-tree/r-tree context for itself.
 type index struct {
@@ -803,11 +832,44 @@ func renameFile(src, dest string) error {
 	return err
 }
 
+// loadOp represents a single command parsed from a load stream.
+type loadOp struct {
+	item  *dbItem // the item to set or delete
+	del   bool    // true for a DEL command
+	flush bool    // true for a FLUSHDB command
+}
+
+// applyLoadOp applies a single parsed load command to the database.
+func (db *DB) applyLoadOp(op loadOp) {
+	switch {
+	case op.flush:
+		db.keys = btreeNew(lessCtx(nil))
+		db.exps = btreeNew(lessCtx(&exctx{db}))
+		db.idxs = make(map[string]*index)
+	case op.del:
+		db.deleteFromDatabase(op.item)
+	default:
+		db.insertIntoDatabase(op.item)
+	}
+}
+
 // readLoad reads from the reader and loads commands into the database.
 // modTime is the modified time of the reader, should be no greater than
 // the current time.Now().
 // Returns the number of bytes of the last command read and the error if any.
 func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
+	return db.readLoadOps(rd, modTime, db.applyLoadOp)
+}
+
+// readLoadOps reads and parses commands from the reader, passing each
+// command to apply as it is parsed. It does not mutate the database
+// directly, allowing the caller to defer applying the commands until the
+// entire stream has been validated.
+// modTime is the modified time of the reader, should be no greater than
+// the current time.Now().
+// Returns the number of bytes of the last command read and the error if any.
+func (db *DB) readLoadOps(rd io.Reader, modTime time.Time,
+	apply func(op loadOp)) (n int64, err error) {
 	defer func() {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
@@ -944,21 +1006,21 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 					exat = time.Unix(ex, 0)
 				}
 				if exat.After(now) {
-					db.insertIntoDatabase(&dbItem{
+					apply(loadOp{item: &dbItem{
 						key: parts[1],
 						val: parts[2],
 						opts: &dbItemOpts{
 							ex:   true,
 							exat: exat,
 						},
-					})
+					}})
 				} else {
-					db.deleteFromDatabase(&dbItem{
+					apply(loadOp{item: &dbItem{
 						key: parts[1],
-					})
+					}, del: true})
 				}
 			} else {
-				db.insertIntoDatabase(&dbItem{key: parts[1], val: parts[2]})
+				apply(loadOp{item: &dbItem{key: parts[1], val: parts[2]}})
 			}
 		} else if (parts[0][0] == 'd' || parts[0][0] == 'D') &&
 			(parts[0][1] == 'e' || parts[0][1] == 'E') &&
@@ -967,12 +1029,10 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 			if len(parts) != 2 {
 				return totalSize, ErrInvalid
 			}
-			db.deleteFromDatabase(&dbItem{key: parts[1]})
+			apply(loadOp{item: &dbItem{key: parts[1]}, del: true})
 		} else if (parts[0][0] == 'f' || parts[0][0] == 'F') &&
 			strings.ToLower(parts[0]) == "flushdb" {
-			db.keys = btreeNew(lessCtx(nil))
-			db.exps = btreeNew(lessCtx(&exctx{db}))
-			db.idxs = make(map[string]*index)
+			apply(loadOp{flush: true})
 		} else {
 			return totalSize, ErrInvalid
 		}
