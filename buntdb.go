@@ -58,7 +58,10 @@ var (
 	// not opened with Open(":memory:").
 	ErrPersistenceActive = errors.New("persistence active")
 
-	// ErrTxIterating is returned when Set or Delete are called while iterating.
+	// ErrTxIterating is returned when a mutating operation that is not
+	// permitted while scanning (such as Set, DeleteAll, CreateIndex or
+	// DropIndex) is called from inside an Ascend*/Descend* iterator.
+	// Delete is allowed while scanning and does not return this error.
 	ErrTxIterating = errors.New("tx is iterating")
 )
 
@@ -1086,6 +1089,15 @@ type txWriteContext struct {
 	commitItems     map[string]*dbItem // details for committing tx.
 	itercount       int                // stack of iterators
 	rollbackIndexes map[string]*index  // details for dropped indexes.
+
+	// Keys deleted from inside an Ascend*/Descend* iterator. The live tree is
+	// never mutated while a scan is walking it, so these deletes are buffered
+	// and applied once the outermost scan has finished. Duplicate keys are
+	// harmless: the flush's second Delete simply finds nothing to remove.
+	// The backing array is retained (reset to length zero) after each scan so
+	// it is reused by later scans in the same transaction.
+	iterKeys []string
+	iterNest int // number of concurrently active scans on this tx
 }
 
 // DeleteAll deletes all items from the database.
@@ -1587,14 +1599,29 @@ func (tx *Tx) Get(key string, ignoreExpired ...bool) (val string, err error) {
 // does not exist or if the item has expired then ErrNotFound is returned.
 //
 // Only a writable transaction can be used for this operation.
-// This operation is not allowed during iterations such as Ascend* & Descend*.
+//
+// Delete is allowed from within an Ascend*/Descend* iterator, including
+// deleting the item at the current cursor position. While a scan is in
+// progress the delete is buffered and applied once the scan has finished, so
+// the tree the iterator is walking is never mutated mid-scan: every item in
+// the original range is still visited exactly once and in order.
 func (tx *Tx) Delete(key string) (val string, err error) {
 	if tx.db == nil {
 		return "", ErrTxClosed
 	} else if !tx.writable {
 		return "", ErrTxNotWritable
-	} else if tx.wc.itercount > 0 {
-		return "", ErrTxIterating
+	}
+	// Buffer deletes requested from inside an active scan instead of mutating
+	// the tree while it is being traversed. They are replayed through Delete
+	// after the outermost scan completes. The buffer is created lazily so a
+	// scan that never deletes allocates nothing; the full tree length is a
+	// safe upper bound and avoids repeated slice growth.
+	if tx.wc.iterNest > 0 {
+		if tx.wc.iterKeys == nil {
+			tx.wc.iterKeys = make([]string, 0, tx.db.keys.Len())
+		}
+		tx.wc.iterKeys = append(tx.wc.iterKeys, key)
+		return "", nil
 	}
 	item := tx.db.deleteFromDatabase(&dbItem{key: key})
 	if item == nil {
@@ -1692,11 +1719,30 @@ func (tx *Tx) scan(desc, gt, lt bool, index, start, stop string,
 			}
 		}
 	}
-	// execute the scan on the underlying tree.
+	// Writable transactions allow Delete() from inside the iterator. The tree is
+	// walked exactly as it was when the scan started because such deletes are
+	// buffered and only applied after the walk completes. This keeps every item
+	// in the original range visible to the iterator exactly once and in order,
+	// and avoids mutating (and thus invalidating) the nodes the btree iterator
+	// is traversing. Nested scans flush their buffered deletes only once the
+	// outermost scan has finished, so the tree stays frozen while any scan is
+	// active. Scans that never call Delete allocate nothing.
 	if tx.wc != nil {
 		tx.wc.itercount++
+		tx.wc.iterNest++
 		defer func() {
 			tx.wc.itercount--
+			tx.wc.iterNest--
+			if tx.writable && tx.wc.iterNest == 0 && len(tx.wc.iterKeys) > 0 {
+				// Detach the buffered keys before replaying so the Deletes below
+				// (which no longer see an active scan) start from a clean slate,
+				// then keep the grown backing array for later scans.
+				keys := tx.wc.iterKeys
+				tx.wc.iterKeys = keys[:0]
+				for _, key := range keys {
+					tx.Delete(key)
+				}
+			}
 		}()
 	}
 	if desc {

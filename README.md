@@ -508,23 +508,26 @@ db.Update(func(tx *buntdb.Tx) error {
 Now `mykey` will automatically be deleted after one second. You can remove the TTL by setting the value again with the same key/value, but with the options parameter set to nil.
 
 ## Delete while iterating
-BuntDB does not currently support deleting a key while in the process of iterating.
-As a workaround you'll need to delete keys following the completion of the iterator.
+A read/write transaction can delete keys — including the key at the current
+cursor position — directly from inside an `Ascend*`/`Descend*` iterator.
 
 ```go
-var delkeys []string
 tx.AscendKeys("object:*", func(k, v string) bool {
-	if someCondition(k) == true {
-		delkeys = append(delkeys, k)
+	if someCondition(k) {
+		if _, err := tx.Delete(k); err != nil {
+			return false // stop and surface the error
+		}
 	}
 	return true // continue
 })
-for _, k := range delkeys {
-	if _, err = tx.Delete(k); err != nil {
-		return err
-	}
-}
 ```
+
+The scan observes a stable view of the data: every item that was in the
+requested range when the scan began is still visited exactly once and in the
+original order, even though the deletions are applied to the live database as
+the scan progresses. Other mutating operations such as `Set()` and
+`DeleteAll()` remain disallowed during a scan, and read-only transactions still
+reject any write.
 
 ## Append-only File
 

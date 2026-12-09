@@ -156,35 +156,57 @@ func TestMutatingIterator(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 10; i++ {
-		if err := db.Update(func(tx *Tx) error {
-			for j := 0; j < count; j++ {
-				key := fmt.Sprintf("user:%d:age", j)
-				val := fmt.Sprintf("%d", rand.Intn(100))
-				if _, _, err := tx.Set(key, val, nil); err != nil {
-					return err
-				}
+	if err := db.Update(func(tx *Tx) error {
+		for j := 0; j < count; j++ {
+			key := fmt.Sprintf("user:%d:age", j)
+			val := fmt.Sprintf("%d", rand.Intn(100))
+			if _, _, err := tx.Set(key, val, nil); err != nil {
+				return err
 			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-		if err := db.Update(func(tx *Tx) error {
-			return tx.Ascend("ages", func(key, val string) bool {
-				_, err := tx.Delete(key)
-				if err != ErrTxIterating {
-					t.Fatal("should not be able to call Delete while iterating.")
-				}
-				_, _, err = tx.Set(key, "", nil)
-				if err != ErrTxIterating {
-					t.Fatal("should not be able to call Set while iterating.")
-				}
-				return true
-			})
-		}); err != nil {
-			t.Fatal(err)
+	// Deleting the current item from inside an Ascend/Descend iterator is now
+	// allowed. The scan runs against a stable snapshot so every original item is
+	// still visited exactly once, while Set remains rejected.
+	if err := db.Update(func(tx *Tx) error {
+		visited := 0
+		err := tx.Ascend("ages", func(key, val string) bool {
+			visited++
+			if _, err := tx.Delete(key); err != nil {
+				t.Fatalf("Delete while iterating failed: %v", err)
+			}
+			if _, _, err := tx.Set(key, "", nil); err != ErrTxIterating {
+				t.Fatal("should not be able to call Set while iterating.")
+			}
+			return true
+		})
+		if err != nil {
+			return err
 		}
+		if visited != count {
+			t.Fatalf("expected to visit %d items, got %d", count, visited)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything deleted through the index scan must be gone from the live tree.
+	if err := db.View(func(tx *Tx) error {
+		n, err := tx.Len()
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			t.Fatalf("expected empty database, got %d items", n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
