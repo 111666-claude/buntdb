@@ -233,18 +233,49 @@ func (db *DB) Save(wr io.Writer) error {
 	return nil
 }
 
-// Load loads commands from reader. This operation blocks all reads and writes.
+// Load replaces the contents of the database with the commands read from
+// reader. This operation blocks all reads and writes.
 // Note that this can only work for fully in-memory databases opened with
 // Open(":memory:").
+//
+// The backup is parsed into a private generation of keys, expirations, and
+// indexes. The live database is only switched over after the entire reader
+// has been consumed successfully, so a truncated or otherwise failed backup
+// leaves the previous data untouched. Existing index definitions are rebuilt
+// against the new contents, unless the backup contains a FLUSHDB command.
 func (db *DB) Load(rd io.Reader) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.closed {
+		return ErrDatabaseClosed
+	}
 	if db.persist {
 		// cannot load into databases that persist to disk
 		return ErrPersistenceActive
 	}
-	_, err := db.readLoad(rd, time.Now())
-	return err
+	// Stage the whole backup in a private database generation. Nothing in
+	// the live database is mutated until every command has been read.
+	staging := &DB{
+		keys: btreeNew(lessCtx(nil)),
+		idxs: make(map[string]*index, len(db.idxs)),
+	}
+	staging.exps = btreeNew(lessCtx(&exctx{staging}))
+	for name, idx := range db.idxs {
+		nidx := idx.clearCopy()
+		nidx.db = staging
+		staging.idxs[name] = nidx
+	}
+	if _, err := staging.readLoad(rd, time.Now()); err != nil {
+		return err
+	}
+	// The complete new generation parsed cleanly. Publish it in one step.
+	for _, idx := range staging.idxs {
+		idx.db = db
+	}
+	db.keys = staging.keys
+	db.exps = staging.exps
+	db.idxs = staging.idxs
+	return nil
 }
 
 // index represents a b-tree or r-tree index and also acts as the
