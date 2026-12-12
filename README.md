@@ -558,6 +558,26 @@ The `Config.SyncPolicy` has the following options:
 - `EverySecond` - fsync every second, fast and safer, this is the default
 - `Always` - fsync after every write, very durable, slower
 
+### Closing the database
+
+`Close` releases the database resources and is safe to call concurrently.
+It waits for every in-flight transaction, including read-only snapshots, to
+finish, then flushes the aof file to stable storage before releasing it. All
+transactions that begin after the shutdown has started are rejected with
+`ErrDatabaseClosed`.
+
+Once a shutdown has begun, a writable transaction that has not yet committed
+can no longer commit: its changes are rolled back and `Commit` returns
+`ErrDatabaseClosed`. Writes that committed before the shutdown are flushed to
+disk and are visible after reopening, so a restart never has to guess whether
+the shutdown completed.
+
+If the final flush or the file close fails, `Close` returns an error that
+matches `ErrCloseFailed`; the underlying disk error is available through
+`errors.Is`/`errors.As`. The database is closed either way. Calling `Close`
+again replays the exact same result, so a failure never turns into a success.
+After a successful close, later calls return `ErrDatabaseClosed`.
+
 ## Config
 
 Here are some configuration options that can be use to change various behaviors of the database.

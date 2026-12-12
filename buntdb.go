@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/btree"
@@ -40,6 +41,11 @@ var (
 
 	// ErrDatabaseClosed is returned when the database is closed.
 	ErrDatabaseClosed = errors.New("database closed")
+
+	// ErrCloseFailed is returned by Close when the database file could not
+	// be fully synchronized or closed. The underlying disk errors are
+	// reported through errors.Is and errors.As on the returned error.
+	ErrCloseFailed = errors.New("database close failed")
 
 	// ErrIndexExists is returned when an index already exists in the database.
 	ErrIndexExists = errors.New("index exists")
@@ -74,7 +80,12 @@ type DB struct {
 	idxs      map[string]*index // the index trees.
 	insIdxs   []*index          // a reuse buffer for gathering indexes
 	flushes   int               // a count of the number of disk flushes
-	closed    bool              // set when the database has been closed
+	closed    bool              // set when the database has finished closing
+	closing   uint32            // set (atomically) when shutdown starts
+	closeErr  error             // result of the close operation, replayed later
+	closeMu   sync.Mutex        // serializes the callers of Close
+	done      chan struct{}     // closed when the database begins shutting down
+	bgExited  chan struct{}     // closed when the background manager has exited
 	config    Config            // the database configuration
 	persist   bool              // do we write to disk
 	shrinking bool              // when an aof shrink is in-process.
@@ -169,29 +180,149 @@ func Open(path string) (*DB, error) {
 		}
 	}
 	// start the background manager.
+	db.done = make(chan struct{})
+	db.bgExited = make(chan struct{})
 	go db.backgroundManager()
 	return db, nil
 }
 
+// isClosing reports whether the database has begun shutting down.
+func (db *DB) isClosing() bool {
+	return atomic.LoadUint32(&db.closing) != 0
+}
+
+// closeError is returned by Close when the database file could not be fully
+// synchronized or closed. It matches ErrCloseFailed with errors.Is, and also
+// matches each of the underlying disk errors.
+type closeError struct {
+	syncErr  error
+	closeErr error
+}
+
+func (e *closeError) Error() string {
+	if e.syncErr != nil && e.closeErr != nil {
+		return fmt.Sprintf("%s: sync: %v; close: %v",
+			ErrCloseFailed, e.syncErr, e.closeErr)
+	}
+	if e.syncErr != nil {
+		return fmt.Sprintf("%s: sync: %v", ErrCloseFailed, e.syncErr)
+	}
+	return fmt.Sprintf("%s: close: %v", ErrCloseFailed, e.closeErr)
+}
+
+// Is reports whether target identifies this failure. It covers ErrCloseFailed
+// and the underlying disk errors, so callers can inspect the cause with
+// errors.Is even on Go versions that do not unwrap multiple errors.
+func (e *closeError) Is(target error) bool {
+	if target == ErrCloseFailed {
+		return true
+	}
+	if e.syncErr != nil && errors.Is(e.syncErr, target) {
+		return true
+	}
+	return e.closeErr != nil && errors.Is(e.closeErr, target)
+}
+
+// Unwrap exposes ErrCloseFailed and the underlying disk errors to errors.Is
+// and errors.As.
+func (e *closeError) Unwrap() []error {
+	errs := make([]error, 0, 3)
+	errs = append(errs, ErrCloseFailed)
+	if e.syncErr != nil {
+		errs = append(errs, e.syncErr)
+	}
+	if e.closeErr != nil {
+		errs = append(errs, e.closeErr)
+	}
+	return errs
+}
+
+// closeResult reports the result of a finished Close.
+func (db *DB) closeResult() error {
+	if db.closeErr != nil {
+		return db.closeErr
+	}
+	return ErrDatabaseClosed
+}
+
 // Close releases all database resources.
-// All transactions must be closed before closing the database.
+//
+// Close waits for every in-flight transaction, including read-only
+// snapshots, to finish before shutting down. New transactions are rejected
+// from the moment the shutdown begins. When the database persists to disk,
+// Close flushes the file to stable storage before releasing it, and returns
+// an error matching ErrCloseFailed if that flush or the file close fails.
+//
+// A failed Close still leaves the database closed: no new transactions can
+// begin. Every subsequent call to Close reports the same result, so the
+// outcome never changes from error to success. The only exception is a
+// successful close, which reports ErrDatabaseClosed on later calls.
 func (db *DB) Close() error {
+	// Serialize Close callers. Concurrent callers cannot observe a partial
+	// shutdown, and the second caller replays the first caller's result.
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+
+	if atomic.LoadUint32(&db.closing) != 0 {
+		// closeMu serializes Close callers, so a non-zero flag here means an
+		// earlier Close already finished; either successfully or with an
+		// error. Replay that exact result. No transaction can be in flight
+		// because Begin rejects every call once the flag is set.
+		db.mu.RLock()
+		err := db.closeResult()
+		db.mu.RUnlock()
+		return err
+	}
+
+	// Begin the shutdown before waiting for any lock. Every later Begin is
+	// rejected by the flag, and a writable transaction that is already
+	// holding the lock observes the flag when it tries to Commit, rolls its
+	// changes back, and fails with ErrDatabaseClosed. Setting the flag first
+	// is what lets an in-flight writable transaction be interrupted while it
+	// owns the lock; closing db.done wakes the background manager.
+	atomic.StoreUint32(&db.closing, 1)
+	if db.done != nil {
+		close(db.done)
+	}
+
+	// Wait for in-flight transactions. A read-only snapshot holds mu.RLock
+	// and must be allowed to finish in full, so acquiring the write lock
+	// blocks until every such snapshot has ended. A writable transaction
+	// holds mu.Lock; it observes the closing flag on Commit, rolls back, and
+	// releases the lock, which lets this drain proceed.
+	//
+	// New transactions are already rejected by Begin, so nothing can join
+	// the in-flight set while we wait.
 	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return ErrDatabaseClosed
+	db.mu.Unlock()
+
+	// The background manager stops all of its work once it observes db.done.
+	// Wait for it before touching the file so that it cannot race the final
+	// sync or file close.
+	if db.bgExited != nil {
+		<-db.bgExited
 	}
-	db.closed = true
-	if db.persist {
-		db.file.Sync() // do a sync but ignore the error
-		if err := db.file.Close(); err != nil {
-			return err
-		}
+
+	db.mu.Lock()
+	var syncErr, fileErr error
+	if db.persist && db.file != nil {
+		// Committed writes have been written to the file by now. Flush them
+		// to stable storage; a failure here is reported to the caller.
+		syncErr = db.file.Sync()
+		fileErr = db.file.Close()
 	}
+	var err error
+	if syncErr != nil || fileErr != nil {
+		err = &closeError{syncErr: syncErr, closeErr: fileErr}
+	}
+	db.closeErr = err
 	// Let's release all references to nil. This will help both with debugging
 	// late usage panics and it provides a hint to the garbage collector
 	db.keys, db.exps, db.idxs, db.file = nil, nil, nil, nil
-	return nil
+	db.closed = true
+	db.mu.Unlock()
+
+	return err
 }
 
 // Save writes a snapshot of the database to a writer. This operation blocks all
@@ -199,9 +330,12 @@ func (db *DB) Close() error {
 // in-memory databases using the ":memory:". Database that persist to disk
 // can be snapshotted by simply copying the database file.
 func (db *DB) Save(wr io.Writer) error {
-	var err error
 	db.mu.RLock()
 	defer db.mu.RUnlock()
+	if db.closed || db.isClosing() {
+		return ErrDatabaseClosed
+	}
+	var err error
 	// use a buffered writer and flush every 4MB
 	var buf []byte
 	now := time.Now()
@@ -238,6 +372,9 @@ func (db *DB) Save(wr io.Writer) error {
 func (db *DB) Load(rd io.Reader) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.closed || db.isClosing() {
+		return ErrDatabaseClosed
+	}
 	if db.persist {
 		// cannot load into databases that persist to disk
 		return ErrPersistenceActive
@@ -431,7 +568,7 @@ func (db *DB) Indexes() ([]string, error) {
 func (db *DB) ReadConfig(config *Config) error {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	if db.closed {
+	if db.closed || db.isClosing() {
 		return ErrDatabaseClosed
 	}
 	*config = db.config
@@ -442,7 +579,7 @@ func (db *DB) ReadConfig(config *Config) error {
 func (db *DB) SetConfig(config Config) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
+	if db.closed || db.isClosing() {
 		return ErrDatabaseClosed
 	}
 	switch config.SyncPolicy {
@@ -544,10 +681,16 @@ func (db *DB) deleteFromDatabase(item *dbItem) *dbItem {
 // backgroundManager runs continuously in the background and performs various
 // operations such as removing expired items and syncing to disk.
 func (db *DB) backgroundManager() {
+	defer close(db.bgExited)
 	flushes := 0
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	for range t.C {
+	for {
+		select {
+		case <-db.done:
+			return
+		case <-t.C:
+		}
 		var shrink bool
 		// Open a standard view. This will take a full lock of the
 		// database thus allowing for access to anything we need.
@@ -614,6 +757,9 @@ func (db *DB) backgroundManager() {
 		func() {
 			db.mu.Lock()
 			defer db.mu.Unlock()
+			if db.closed || db.isClosing() {
+				return
+			}
 			if db.persist && db.config.SyncPolicy == EverySecond &&
 				flushes != db.flushes {
 				_ = db.file.Sync()
@@ -634,7 +780,7 @@ func (db *DB) backgroundManager() {
 // log entries. This operation does not block the database.
 func (db *DB) Shrink() error {
 	db.mu.Lock()
-	if db.closed {
+	if db.closed || db.isClosing() {
 		db.mu.Unlock()
 		return ErrDatabaseClosed
 	}
@@ -683,7 +829,7 @@ func (db *DB) Shrink() error {
 		err := func() error {
 			db.mu.RLock()
 			defer db.mu.RUnlock()
-			if db.closed {
+			if db.closed || db.isClosing() {
 				return ErrDatabaseClosed
 			}
 			done = true
@@ -723,7 +869,7 @@ func (db *DB) Shrink() error {
 		// lock/unlock.
 		db.mu.Lock()
 		defer db.mu.Unlock()
-		if db.closed {
+		if db.closed || db.isClosing() {
 			return ErrDatabaseClosed
 		}
 		// We are going to open a new version of the aof file so that we do
@@ -1110,12 +1256,18 @@ func (tx *Tx) DeleteAll() error {
 //
 // All transactions must be closed by calling Commit() or Rollback() when done.
 func (db *DB) Begin(writable bool) (*Tx, error) {
+	// Check before taking the lock so that a caller arriving during shutdown
+	// fails immediately instead of queueing behind a Close that is itself
+	// waiting for the lock.
+	if db.isClosing() {
+		return nil, ErrDatabaseClosed
+	}
 	tx := &Tx{
 		db:       db,
 		writable: writable,
 	}
 	tx.lock()
-	if db.closed {
+	if db.closed || db.isClosing() {
 		tx.unlock()
 		return nil, ErrDatabaseClosed
 	}
@@ -1190,6 +1342,17 @@ func (tx *Tx) Commit() error {
 		return ErrTxClosed
 	} else if !tx.writable {
 		return ErrTxNotWritable
+	}
+	// Once shutdown begins, a transaction that has not committed can no
+	// longer commit. Its changes are rolled back and ErrDatabaseClosed is
+	// returned. This makes in-flight uncommitted work fail deterministically
+	// instead of being silently dropped or, worse, written after Close has
+	// already flushed and released the file.
+	if tx.db.isClosing() {
+		tx.rollbackInner()
+		tx.unlock()
+		tx.db = nil
+		return ErrDatabaseClosed
 	}
 	var err error
 	if tx.db.persist && (len(tx.wc.commitItems) > 0 || tx.wc.rbkeys != nil) {
