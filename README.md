@@ -451,6 +451,38 @@ db.View(func(tx *buntdb.Tx) error {
 // 2: {"name":{"first":"Janet","last":"Prichard"},"age":47}
 ```
 
+## Transactional Index Migration
+
+Replacing several index definitions one at a time with `CreateIndex` and
+`DropIndex` publishes each change separately, so a failure midway can leave
+queries observing a half-migrated set of indexes. `MigrateIndexes` applies any
+number of index definitions as a single all-or-nothing operation: every
+candidate index is built from the same consistent view of the key tree while
+the write transaction holds the database lock, and the live indexes are only
+swapped once every definition has been validated and every candidate rebuilt
+successfully. Read-only transactions that started before the switch keep
+serving the previous generation; transactions started afterwards see the
+complete new generation, never a mix.
+
+```go
+// All definitions validate and build together, or nothing changes.
+err := db.MigrateIndexes(
+    buntdb.NewIndexMigration("idx_users", "user:*", buntdb.IndexJSON("age")),
+    buntdb.NewSpatialIndexMigration("geo", "*", buntdb.IndexRect),
+)
+```
+
+Use `NewJSONIndexMigration` for JSON indexes so that an illegal path is
+rejected up front with `ErrInvalidIndexPath`. Duplicate names within one plan
+fail with `ErrIndexExists` before anything is built. If any definition is
+illegal or any rebuild fails (including a panicking user comparator), the
+previous index generation, all data, and any outstanding cursors stay
+intact. Correct the definitions and call `MigrateIndexes` again: each name is
+registered exactly once and retries never leave duplicate indexes behind.
+`Tx.MigrateIndexes` is also available inside a read/write transaction, where
+it commits or rolls back together with any key/value writes in the same
+transaction.
+
 ## Descending Ordered Index
 Any index can be put in descending order by wrapping it's less function with `buntdb.Desc`.
 
